@@ -1,17 +1,21 @@
 package com.example.vms.controller;
 
-import com.example.vms.dto.AddCameraRequest;
-import com.example.vms.dto.RecordingRequest;
-import com.example.vms.service.WowzaRecordingService;
-import jakarta.validation.Valid;
+import java.util.Map;
+
 import org.springframework.http.ResponseEntity;
 import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Map;
+import com.example.vms.dto.AddCameraRequest;
+import com.example.vms.dto.AddCameraResponse;
+import com.example.vms.dto.RecordingRequest;
+import com.example.vms.service.WowzaRecordingService;
+
+import jakarta.validation.Valid;
 
 @RestController
 @RequestMapping("/api/v1/recording")
@@ -36,8 +40,13 @@ public class WowzaRecordingController {
     }
 
     @PostMapping("/add-camera")
-    public ResponseEntity<Map<String, Object>> addCamera(@Valid @RequestBody AddCameraRequest request) {
-        Map<String, Object> result = recordingService.addRtspCamera(request.getStreamName(), request.getRtspUrl());
+    public ResponseEntity<AddCameraResponse> addCamera(@Valid @RequestBody AddCameraRequest request) {
+        AddCameraResponse result = recordingService.addRtspCamera(request.getStreamName(), request.getRtspUrl());
         return ResponseEntity.ok(result);
+    }
+
+    @GetMapping("/cameras")
+    public ResponseEntity<Object> listCameras() {
+        return ResponseEntity.ok(recordingService.listCameras());
     }
 }

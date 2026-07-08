@@ -2,7 +2,9 @@ server:
   port: 8080
 
 wowza:
-  baseUrl: http://wse-01.viotech.local:8088
+  baseUrl: http://wse-01.viotech.local:8087
+  username: baohv
+  password: n7FuKNTV@@
   serverName: _defaultServer_
   vhostName: _defaultVHost_
   applicationName: live

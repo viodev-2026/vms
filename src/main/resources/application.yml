@@ -9,5 +9,5 @@ wowza:
   vhostName: _defaultVHost_
   applicationName: live
   instanceName: _definst_
-  recordPath: /var/recordings
+  recordPath: D:/recordings
   recordingFormat: mp4

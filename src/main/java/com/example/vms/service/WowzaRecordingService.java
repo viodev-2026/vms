@@ -9,33 +9,66 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.http.HttpStatus;
 import org.springframework.core.ParameterizedTypeReference;
 
 import java.io.IOException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import jakarta.annotation.PreDestroy;
 
 @Service
 public class WowzaRecordingService {
     private static final Logger log = LoggerFactory.getLogger(WowzaRecordingService.class);
+    private static final long AUTO_STOP_SECONDS = 60;
+
     private final WowzaProperties properties;
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
+    private final ScheduledExecutorService autoStopScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "wowza-recording-auto-stop");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Map<String, ScheduledFuture<?>> autoStopTasks = new ConcurrentHashMap<>();
 
     public WowzaRecordingService(WowzaProperties properties) {
         this.properties = properties;
-        this.restTemplate = new RestTemplate();
+        this.restTemplate = new RestTemplate(buildRequestFactory());
         this.objectMapper = new ObjectMapper();
+    }
+
+    @PreDestroy
+    void shutdownScheduler() {
+        autoStopScheduler.shutdownNow();
+    }
+
+    private static SimpleClientHttpRequestFactory buildRequestFactory() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory() {
+            @Override
+            protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+                super.prepareConnection(connection, httpMethod);
+                connection.setRequestProperty("Connection", "close");
+            }
+        };
+        factory.setConnectTimeout(5000);
+        factory.setReadTimeout(20000);
+        return factory;
     }
 
     public String buildBaseUri() {
@@ -47,56 +80,74 @@ public class WowzaRecordingService {
                 properties.getInstanceName());
     }
 
+    private String buildApplicationUri() {
+        return String.format("%s/v2/servers/%s/vhosts/%s/applications/%s",
+                properties.getBaseUrl(),
+                properties.getServerName(),
+                properties.getVhostName(),
+                properties.getApplicationName());
+    }
+
     public Map<String, Object> enableRecording(String streamName, String fileName) {
         if (!StringUtils.hasText(fileName)) {
-            fileName = streamName + "." + properties.getRecordingFormat();
+            fileName = streamName;
         }
 
         Map<String, Object> body = new HashMap<>();
+        body.put("recorderName", streamName);
         body.put("serverName", properties.getServerName());
-        body.put("vhostName", properties.getVhostName());
         body.put("applicationName", properties.getApplicationName());
         body.put("instanceName", properties.getInstanceName());
-        body.put("streamName", streamName);
-        body.put("mediaCasterType", "rtmp");
-        body.put("output", Map.of(
-                "baseDir", properties.getRecordPath(),
-                "fileName", fileName,
-                "format", properties.getRecordingFormat()));
-        body.put("action", "startRecording");
+        body.put("fileFormat", properties.getRecordingFormat());
+        body.put("baseFile", fileName);
+        body.put("outputPath", properties.getRecordPath());
+        body.put("segmentationType", "None");
+        body.put("startOnKeyFrame", true);
 
-        return postRecordingAction(body);
+        Map<String, Object> result = createStreamRecorder(streamName, body);
+        scheduleAutoStop(streamName);
+        return result;
     }
 
     public Map<String, Object> disableRecording(String streamName) {
-        Map<String, Object> body = new HashMap<>();
-        body.put("serverName", properties.getServerName());
-        body.put("vhostName", properties.getVhostName());
-        body.put("applicationName", properties.getApplicationName());
-        body.put("instanceName", properties.getInstanceName());
-        body.put("streamName", streamName);
-        body.put("action", "stopRecording");
+        cancelAutoStop(streamName);
+        return stopStreamRecorder(streamName);
+    }
 
-        return postRecordingAction(body);
+    private void scheduleAutoStop(String streamName) {
+        cancelAutoStop(streamName);
+        ScheduledFuture<?> task = autoStopScheduler.schedule(() -> {
+            try {
+                stopStreamRecorder(streamName);
+                log.info("Auto-stopped recording for {} after {}s", streamName, AUTO_STOP_SECONDS);
+            } catch (Exception e) {
+                log.error("Auto-stop recording failed for {}", streamName, e);
+            } finally {
+                autoStopTasks.remove(streamName);
+            }
+        }, AUTO_STOP_SECONDS, TimeUnit.SECONDS);
+        autoStopTasks.put(streamName, task);
+    }
+
+    private void cancelAutoStop(String streamName) {
+        ScheduledFuture<?> existing = autoStopTasks.remove(streamName);
+        if (existing != null) {
+            existing.cancel(false);
+        }
     }
 
     public AddCameraResponse addRtspCamera(String streamName, String rtspUrl) {
         Map<String, Object> body = new HashMap<>();
+        body.put("name", streamName);
         body.put("serverName", properties.getServerName());
-        body.put("vhostName", properties.getVhostName());
-        body.put("applicationName", properties.getApplicationName());
-        body.put("instanceName", properties.getInstanceName());
-        body.put("sourceType", "rtsp");
-        body.put("streamName", streamName);
-        body.put("connection", Map.of(
-                "uri", rtspUrl));
+        body.put("uri", rtspUrl);
         JsonNode wowzaResponse;
         JsonNode sourcesSnapshot;
         boolean verified = false;
 
         try {
-            wowzaResponse = postSourceConnection(body);
-            sourcesSnapshot = listSources();
+            wowzaResponse = createStreamFile(body);
+            sourcesSnapshot = listStreamFiles();
             verified = containsStreamName(sourcesSnapshot, streamName);
         } catch (Exception e) {
             wowzaResponse = objectMapper.createObjectNode().put("error",
@@ -119,12 +170,12 @@ public class WowzaRecordingService {
     }
 
     public JsonNode listCameras() {
-        return listSources();
+        return listStreamFiles();
     }
 
-    private JsonNode postSourceConnection(Map<String, Object> body) {
+    private JsonNode createStreamFile(Map<String, Object> body) {
         try {
-            URI uri = new URI(buildBaseUri() + "/sources");
+            URI uri = new URI(buildApplicationUri() + "/streamfiles");
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.setAccept(java.util.List.of(MediaType.APPLICATION_JSON));
@@ -135,31 +186,11 @@ public class WowzaRecordingService {
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
 
             ResponseEntity<String> response = restTemplate.exchange(uri, HttpMethod.POST, request, String.class);
-
-            if (response != null && looksLikeHtml(response.getBody() == null ? "" : response.getBody(),
-                    response.getHeaders().getContentType() != null ? response.getHeaders().getContentType().toString()
-                            : null)) {
-                URI alt = buildAlternateUriForPath("/sources");
-                if (alt != null) {
-                    ResponseEntity<String> r2 = restTemplate.exchange(alt, HttpMethod.POST, request, String.class);
-                    return parseJson(r2 != null && r2.getBody() != null ? r2.getBody() : "");
-                }
-            }
-
             return parseJson(response != null && response.getBody() != null ? response.getBody() : "");
         } catch (URISyntaxException e) {
             log.error("Invalid Wowza URI", e);
             throw new IllegalStateException("Invalid Wowza URI", e);
         } catch (HttpClientErrorException hcee) {
-            if (hcee.getStatusCode() == HttpStatus.NOT_FOUND) {
-                // If /sources is not supported, try fallback to incomingstreams
-                try {
-                    return postToIncomingStreams(body);
-                } catch (Exception ex) {
-                    log.error("Fallback to incomingstreams failed", ex);
-                    throw new IllegalStateException("Unable to POST to incomingstreams", ex);
-                }
-            }
             log.error("Wowza client error", hcee);
             throw new IllegalStateException("Wowza client error", hcee);
         } catch (RestClientException e) {
@@ -168,9 +199,9 @@ public class WowzaRecordingService {
         }
     }
 
-    private JsonNode listSources() {
+    private JsonNode listStreamFiles() {
         try {
-            URI uri = new URI(buildBaseUri() + "/sources");
+            URI uri = new URI(buildApplicationUri() + "/streamfiles");
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.setAccept(java.util.List.of(MediaType.APPLICATION_JSON));
@@ -181,17 +212,6 @@ public class WowzaRecordingService {
             HttpEntity<Void> request = new HttpEntity<>(null, headers);
 
             ResponseEntity<String> response = restTemplate.exchange(uri, HttpMethod.GET, request, String.class);
-
-            if (response != null && looksLikeHtml(response.getBody() == null ? "" : response.getBody(),
-                    response.getHeaders().getContentType() != null ? response.getHeaders().getContentType().toString()
-                            : null)) {
-                URI alt = buildAlternateUriForPath("/sources");
-                if (alt != null) {
-                    ResponseEntity<String> r2 = restTemplate.exchange(alt, HttpMethod.GET, request, String.class);
-                    return parseJson(r2 != null && r2.getBody() != null ? r2.getBody() : "");
-                }
-            }
-
             return parseJson(response != null && response.getBody() != null ? response.getBody() : "");
         } catch (URISyntaxException e) {
             log.error("Invalid Wowza URI", e);
@@ -202,86 +222,9 @@ public class WowzaRecordingService {
         }
     }
 
-    private boolean looksLikeHtml(String body, String contentType) {
-        if (contentType != null && contentType.toLowerCase().contains("html")) {
-            return true;
-        }
-        if (body == null)
-            return false;
-        String snippet = body.length() > 200 ? body.substring(0, 200).toLowerCase() : body.toLowerCase();
-        return snippet.contains("<!doctype html") || snippet.contains("<html") || snippet.contains("redirect to login");
-    }
-
-    private URI buildAlternateUriForPath(String pathSuffix) {
+    private Map<String, Object> createStreamRecorder(String streamName, Map<String, Object> body) {
         try {
-            String base = properties.getBaseUrl();
-            if (!StringUtils.hasText(base)) {
-                return null;
-            }
-            String altBase;
-            if (base.contains(":8088")) {
-                altBase = base.replace(":8088", ":8087");
-            } else if (base.contains(":8087")) {
-                altBase = base.replace(":8087", ":8088");
-            } else {
-                altBase = base;
-            }
-
-            String alt = String.format("%s/v2/servers/%s/vhosts/%s/applications/%s/instances/%s%s",
-                    altBase,
-                    properties.getServerName(),
-                    properties.getVhostName(),
-                    properties.getApplicationName(),
-                    properties.getInstanceName(),
-                    pathSuffix);
-            return new URI(alt);
-        } catch (URISyntaxException | IllegalArgumentException e) {
-            return null;
-        }
-    }
-
-    private JsonNode postToIncomingStreams(Map<String, Object> body) {
-        try {
-            // derive streamName and uri from original body
-            String streamName = body.get("streamName") == null ? null : body.get("streamName").toString();
-            String uriStr = null;
-            Object conn = body.get("connection");
-            if (conn instanceof Map) {
-                Object u = ((Map<?, ?>) conn).get("uri");
-                if (u != null)
-                    uriStr = u.toString();
-            }
-
-            Map<String, Object> incoming = new HashMap<>();
-            incoming.put("serverName", properties.getServerName());
-            incoming.put("vhostName", properties.getVhostName());
-            incoming.put("applicationName", properties.getApplicationName());
-            incoming.put("instanceName", properties.getInstanceName());
-            if (streamName != null)
-                incoming.put("name", streamName);
-            if (uriStr != null)
-                incoming.put("sourceIp", uriStr);
-
-            URI uri = new URI(buildBaseUri() + "/incomingstreams");
-            HttpHeaders headers = new HttpHeaders();
-            headers.setContentType(MediaType.APPLICATION_JSON);
-            headers.setAccept(java.util.List.of(MediaType.APPLICATION_JSON));
-            if (StringUtils.hasText(properties.getUsername())) {
-                headers.setBasicAuth(properties.getUsername(),
-                        properties.getPassword() == null ? "" : properties.getPassword());
-            }
-            HttpEntity<Map<String, Object>> request = new HttpEntity<>(incoming, headers);
-
-            ResponseEntity<String> response = restTemplate.exchange(uri, HttpMethod.POST, request, String.class);
-            return parseJson(response != null && response.getBody() != null ? response.getBody() : "");
-        } catch (URISyntaxException | RestClientException ex) {
-            throw new IllegalStateException("Failed to POST to incomingstreams", ex);
-        }
-    }
-
-    private Map<String, Object> postRecordingAction(Map<String, Object> body) {
-        try {
-            URI uri = new URI(buildBaseUri() + "/streamrecordings");
+            URI uri = new URI(buildBaseUri() + "/streamrecorders/" + streamName);
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
@@ -289,6 +232,27 @@ public class WowzaRecordingService {
             ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
                     uri,
                     HttpMethod.POST,
+                    request,
+                    new ParameterizedTypeReference<Map<String, Object>>() {
+                    });
+            return response.getBody();
+        } catch (URISyntaxException e) {
+            throw new IllegalStateException("Invalid Wowza URI", e);
+        } catch (RestClientException e) {
+            throw new IllegalStateException("Unable to communicate with Wowza API", e);
+        }
+    }
+
+    private Map<String, Object> stopStreamRecorder(String streamName) {
+        try {
+            URI uri = new URI(buildBaseUri() + "/streamrecorders/" + streamName + "/actions/stopRecording");
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            HttpEntity<Void> request = new HttpEntity<>(null, headers);
+
+            ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
+                    uri,
+                    HttpMethod.PUT,
                     request,
                     new ParameterizedTypeReference<Map<String, Object>>() {
                     });
@@ -319,6 +283,10 @@ public class WowzaRecordingService {
 
         JsonNode currentStreamName = node.get("streamName");
         if (currentStreamName != null && streamName.equals(currentStreamName.asText())) {
+            return true;
+        }
+        JsonNode currentName = node.get("name");
+        if (currentName != null && streamName.equals(currentName.asText())) {
             return true;
         }
 

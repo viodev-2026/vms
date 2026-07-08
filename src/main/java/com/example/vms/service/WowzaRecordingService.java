@@ -69,6 +69,37 @@ public class WowzaRecordingService {
         return postRecordingAction(body);
     }
 
+    public Map<String, Object> addRtspCamera(String streamName, String rtspUrl) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("serverName", properties.getServerName());
+        body.put("vhostName", properties.getVhostName());
+        body.put("applicationName", properties.getApplicationName());
+        body.put("instanceName", properties.getInstanceName());
+        body.put("sourceType", "rtsp");
+        body.put("streamName", streamName);
+        body.put("connection", Map.of(
+                "uri", rtspUrl
+        ));
+
+        return postSourceConnection(body);
+    }
+
+    private Map<String, Object> postSourceConnection(Map<String, Object> body) {
+        try {
+            URI uri = new URI(buildBaseUri() + "/sources");
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
+
+            ResponseEntity<Map> response = restTemplate.exchange(uri, HttpMethod.POST, request, Map.class);
+            return response.getBody();
+        } catch (URISyntaxException e) {
+            throw new IllegalStateException("Invalid Wowza URI", e);
+        } catch (RestClientException e) {
+            throw new IllegalStateException("Unable to communicate with Wowza API", e);
+        }
+    }
+
     private Map<String, Object> postRecordingAction(Map<String, Object> body) {
         try {
             URI uri = new URI(buildBaseUri() + "/streamrecordings");

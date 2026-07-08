@@ -1,5 +1,6 @@
 package com.example.vms.controller;
 
+import com.example.vms.dto.AddCameraRequest;
 import com.example.vms.dto.RecordingRequest;
 import com.example.vms.service.WowzaRecordingService;
 import jakarta.validation.Valid;
@@ -31,6 +32,12 @@ public class WowzaRecordingController {
         } else {
             result = recordingService.disableRecording(request.getStreamName());
         }
+        return ResponseEntity.ok(result);
+    }
+
+    @PostMapping("/add-camera")
+    public ResponseEntity<Map<String, Object>> addCamera(@Valid @RequestBody AddCameraRequest request) {
+        Map<String, Object> result = recordingService.addRtspCamera(request.getStreamName(), request.getRtspUrl());
         return ResponseEntity.ok(result);
     }
 }

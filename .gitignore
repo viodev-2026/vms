@@ -1,0 +1,9 @@
+# Maven
+/target/
+
+# IDEs
+/.idea/
+*.iml
+
+# OS
+.DS_Store

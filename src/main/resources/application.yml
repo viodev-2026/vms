@@ -1,0 +1,11 @@
+server:
+  port: 8080
+
+wowza:
+  baseUrl: http://wse-01.viotech.local:8088
+  serverName: _defaultServer_
+  vhostName: _defaultVHost_
+  applicationName: live
+  instanceName: _definst_
+  recordPath: /var/recordings
+  recordingFormat: mp4
